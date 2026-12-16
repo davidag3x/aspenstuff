@@ -1,0 +1,229 @@
+What I asked Claude:
+
+I built aspen-checkout-status-modal.js, one script. It uses no reader. When a patron opens Checked Out Titles, the pop-up opens by itself as soon as Aspen finishes loading their items. It lists each physical checkout with its title, due date and barcode, and flags overdue items in red.
+
+Option 3 (mode: 'ils-gates'):
+
+Title: “You are all set”
+Message: the gates check the patron’s account, so they’re cleared to leave, and each item is marked “Cleared.”
+Before turning it on: only use this if your RFID vendor confirms your gates check the ILS instead of reading the tag. If the gates read the tag, this mode would tell patrons they’re cleared when the gate will still alarm.
+
+In my test page, both modes opened automatically and listed the right items. The pop-up showed once per browser session, not again on refresh, and a Checkout status button above the list reopens it. That test page copies Aspen’s checkout markup; I haven’t run it on your live Aspen site.
+
+All the patron-facing wording is in the settings at the top of the file, so you can edit it there.
+
+For barcodes to show in the list, turn on “Display item barcodes in patron checkouts” in Aspen admin. Without it, titles and due dates still show.
+
+
+No, the tag stays physically set to “ON” (AFI 0x07). With ILS-checking gates that doesn’t matter: checking out the item in the ILS is what disarms it, as far as the gate is concerned. A gate that works this way:
+
+reads the tag’s ID (the item barcode) as the patron walks through,
+asks the ILS whether that item is checked out (usually over SIP2 or an API),
+stays quiet if it is checked out, and alarms if it isn’t.
+
+The security setting stored on the tag is never read, so an item checked out in the ILS passes through even though its tag still says “ON”. “Cleared” message is accurate in that setup.
+
+Confirm these with your vendor before relying on it:
+
+Pure ILS mode vs. hybrid. Some gates are set to alarm on the tag’s security bit or on ILS status. In hybrid mode, a tag still set to ON will alarm.
+Offline fallback. If the gate can’t reach the ILS (network or SIP2 outage), many fall back to reading the tag’s security bit. During an outage, every checked-out item with an ON tag would alarm.
+Other libraries’ gates. If patrons return items at another library in a consortium whose gates read the tag, those items may alarm there.
+
+Ask your RFID vendor: “Are our gates set to alarm on ILS item status only, and what do they do if the ILS connection is down?” If the answers are “ILS status only” and “they stay quiet or alert staff, not patrons."
+
+
+
+
+
+CODE  //////////////////////////////////////
+
+aspen-checkout-status-modal.js
+
+
+<script>
+window.AspenCheckoutStatusConfig = { mode: 'ils-gates' };
+/*!
+ * Aspen "Checked Out Titles" Checkout Status Modal  v1.0.0  (Option 3: ILS-checking gates)
+ * No RFID reader, no clicks. Opens by itself on Your Account > Checked Out Titles
+ * and lists the patron's physical checkouts as cleared to leave.
+ * Does NOT change RFID tags.
+ */
+(function () {
+  'use strict';
+  if (window.AspenCheckoutStatus) return;
+
+  var DEFAULTS = {
+    mode: 'status',                      // 'status' | 'ils-gates'
+    pagePattern: /\/MyAccount\/CheckedOut/i,
+    autoOpen: true,                      // open without a click once checkouts load
+    oncePerSession: true,                // don't re-open on every page refresh
+    waitForListMs: 15000,                // give up waiting for Aspen's AJAX list after this
+    showButton: true,                    // "Checkout status" button above the list to reopen
+
+    // Aspen markup (ilsCheckedOutTitle.tpl)
+    rowSelector: '.result[data-record-type="ils"]',
+    titleSelector: '.result-title',
+    labelSelector: '.result-label',
+    valueSelector: '.result-value',
+    barcodeLabel: /barcode/i,
+    dueLabel: /^\s*due\s*$/i,
+    overdueClass: 'bg-overdue',
+    listContainer: '#checkouts',
+
+    // Text (edit freely)
+    titleStatus: 'Before you leave',
+    introStatus: 'These items are checked out to you. Their security tags are still on. Please stop at the service desk or a self-check station to unlock them before you leave, so the gates do not alarm.',
+    titleIls: 'You are all set',
+    introIls: 'These items are checked out to you. Our security gates check your account, so you are cleared to leave with them.',
+    emptyText: 'You have no physical items checked out.',
+    deskText: 'Service desk staff can help if a gate alarms.'
+  };
+  var cfg = Object.assign({}, DEFAULTS, window.AspenCheckoutStatusConfig || {});
+  if (cfg.pagePattern && !cfg.pagePattern.test(location.pathname)) return;
+  var ILS = cfg.mode === 'ils-gates';
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function clean(t) { return String(t || '').replace(/\s+/g, ' ').trim(); }
+
+  /* ------------------------------------------------- read checkouts */
+  function readCheckouts() {
+    return Array.prototype.map.call(document.querySelectorAll(cfg.rowSelector), function (row) {
+      var item = { title: '', barcode: '', due: '', overdue: row.classList.contains(cfg.overdueClass) };
+      var t = row.querySelector(cfg.titleSelector);
+      item.title = t ? clean(t.textContent) : 'Checked out item';
+      Array.prototype.forEach.call(row.querySelectorAll(cfg.labelSelector), function (lab) {
+        var text = lab.textContent || '';
+        var val = lab.parentElement && lab.parentElement.querySelector(cfg.valueSelector);
+        if (!val) return;
+        if (!item.barcode && cfg.barcodeLabel.test(text)) item.barcode = clean(val.textContent);
+        else if (!item.due && cfg.dueLabel.test(text)) item.due = clean(val.textContent);
+      });
+      return item;
+    });
+  }
+
+  /* -------------------------------------------------------------- UI */
+  var host = document.createElement('div');
+  host.id = 'aspen-checkout-status';
+  var root = host.attachShadow({ mode: 'open' });
+  root.innerHTML =
+    '<style>' +
+    ':host{all:initial}[hidden]{display:none!important}' +
+    '*{box-sizing:border-box;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}' +
+    'button:focus-visible{outline:3px solid #f59e0b;outline-offset:2px}' +
+    '.bd{position:fixed;inset:0;z-index:2147483001;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:16px}' +
+    '.bd.on{display:flex}' +
+    '.dlg{background:#fff;color:#0f172a;width:min(620px,100%);max-height:90vh;display:flex;flex-direction:column;border-radius:14px;box-shadow:0 20px 50px rgba(0,0,0,.35)}' +
+    'header{display:flex;align-items:center;gap:12px;padding:18px 20px;border-bottom:1px solid #e2e8f0}' +
+    '.ic{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;font-size:20px;font-weight:700;flex:none}' +
+    '.ic.warn{background:#fef3c7;color:#92400e}.ic.ok{background:#dcfce7;color:#166534}' +
+    'h2{margin:0;font-size:20px;flex:1}' +
+    '.x{background:none;border:0;font-size:26px;line-height:1;cursor:pointer;color:#475569;padding:4px 8px}' +
+    '.body{padding:16px 20px;overflow:auto}' +
+    '.intro{margin:0 0 14px;font-size:16px;line-height:1.45}' +
+    'ul{list-style:none;margin:0;padding:0;display:grid;gap:8px}' +
+    'li{display:flex;align-items:center;gap:12px;padding:12px;border:1px solid #e2e8f0;border-radius:10px}' +
+    '.meta{flex:1;min-width:0}.t{font-weight:600;font-size:16px}' +
+    '.sub{font-size:13px;color:#64748b;word-break:break-all}' +
+    '.pill{font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;white-space:nowrap}' +
+    '.pill.out{background:#e0e7ff;color:#3730a3}.pill.ok{background:#dcfce7;color:#166534}.pill.late{background:#fee2e2;color:#991b1b}' +
+    '.empty{padding:24px 12px;text-align:center;color:#64748b;border:2px dashed #cbd5e1;border-radius:10px}' +
+    '.foot{margin:14px 0 0;font-size:14px;color:#475569}' +
+    'footer{display:flex;justify-content:flex-end;gap:8px;padding:14px 20px;border-top:1px solid #e2e8f0}' +
+    'button.b{border:0;border-radius:8px;padding:11px 18px;font-size:15px;font-weight:600;cursor:pointer;background:#0b5cad;color:#fff}' +
+    '@media (max-width:520px){li{flex-wrap:wrap}}' +
+    '</style>' +
+    '<div class="bd"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="st" aria-describedby="si">' +
+      '<header><span class="ic ' + (ILS ? 'ok">&#10003;' : 'warn">!') + '</span>' +
+      '<h2 id="st">' + esc(ILS ? cfg.titleIls : cfg.titleStatus) + '</h2>' +
+      '<button class="x" type="button" aria-label="Close">&times;</button></header>' +
+      '<div class="body"><p class="intro" id="si">' + esc(ILS ? cfg.introIls : cfg.introStatus) + '</p>' +
+      '<ul class="list"></ul><p class="foot">' + esc(cfg.deskText) + '</p></div>' +
+      '<footer><button class="b ok" type="button">OK</button></footer>' +
+    '</div></div>';
+
+  var q = function (s) { return root.querySelector(s); };
+  var el = { bd: q('.bd'), dlg: q('.dlg'), list: q('.list'), x: q('.x'), ok: q('.ok'), intro: q('.intro') };
+  var isOpen = false, lastFocus = null;
+
+  function render(items) {
+    el.intro.hidden = !items.length;
+    if (!items.length) { el.list.innerHTML = '<li class="empty">' + esc(cfg.emptyText) + '</li>'; return; }
+    el.list.innerHTML = items.map(function (it) {
+      var pill = it.overdue ? '<span class="pill late">Overdue</span>'
+        : ILS ? '<span class="pill ok">Cleared</span>' : '<span class="pill out">Checked out</span>';
+      var sub = [];
+      if (it.due) sub.push('Due ' + it.due);
+      if (it.barcode) sub.push('Barcode ' + it.barcode);
+      return '<li>' + pill + '<div class="meta"><div class="t">' + esc(it.title) + '</div>' +
+        (sub.length ? '<div class="sub">' + esc(sub.join(' · ')) + '</div>' : '') + '</div></li>';
+    }).join('');
+  }
+
+  function open() {
+    render(readCheckouts());
+    if (isOpen) return;
+    isOpen = true; lastFocus = document.activeElement;
+    el.bd.classList.add('on');
+    setTimeout(function () { el.ok.focus(); }, 0);
+  }
+  function close() {
+    isOpen = false; el.bd.classList.remove('on');
+    if (lastFocus && lastFocus.focus) lastFocus.focus();
+  }
+  el.x.addEventListener('click', close);
+  el.ok.addEventListener('click', close);
+  el.bd.addEventListener('click', function (e) { if (e.target === el.bd) close(); });
+  root.addEventListener('keydown', function (e) {
+    if (!isOpen) return;
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    if (e.key === 'Tab') { e.preventDefault(); (root.activeElement === el.ok ? el.x : el.ok).focus(); }
+  });
+
+  /* ------------------------------------------------------------ boot */
+  var SEEN = 'aspenCheckoutStatusShown';
+  function seen() { try { return sessionStorage.getItem(SEEN) === '1'; } catch (e) { return false; } }
+  function markSeen() { try { sessionStorage.setItem(SEEN, '1'); } catch (e) {} }
+
+  function addButton() {
+    var c = document.querySelector(cfg.listContainer);
+    if (!cfg.showButton || !c || document.querySelector('.checkout-status-btn')) return;
+    var w = document.createElement('div'); w.style.cssText = 'margin:10px 0';
+    w.innerHTML = '<button type="button" class="btn btn-default checkout-status-btn">' +
+      '<i class="fas fa-info-circle" aria-hidden="true"></i> Checkout status</button>';
+    w.firstChild.addEventListener('click', open);
+    c.parentNode.insertBefore(w, c);
+  }
+
+  // Aspen fills the list by AJAX; open once the physical-items list has loaded.
+  function listLoaded() {
+    if (document.querySelector(cfg.rowSelector)) return true;
+    var ph = document.getElementById('ilsCheckoutsPlaceholder') || document.getElementById('allCheckoutsPlaceholder');
+    return !!ph && !/loading/i.test(ph.textContent || '');
+  }
+  function boot() {
+    document.body.appendChild(host);
+    addButton();
+    if (!cfg.autoOpen || (cfg.oncePerSession && seen())) return;
+    var start = Date.now(), done = false;
+    function tryOpen() {
+      if (done) return;
+      if (listLoaded()) {
+        done = true; obs.disconnect();
+        setTimeout(function () { addButton(); open(); markSeen(); }, 250); // let the rest of the rows render
+      } else if (Date.now() - start > cfg.waitForListMs) { done = true; obs.disconnect(); }
+    }
+    var obs = new MutationObserver(tryOpen);
+    obs.observe(document.querySelector(cfg.listContainer) || document.body, { childList: true, subtree: true, characterData: true });
+    setTimeout(tryOpen, 0);
+    setTimeout(tryOpen, cfg.waitForListMs + 50);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+
+  window.AspenCheckoutStatus = { version: '1.0.0', config: cfg, open: open, close: close, items: readCheckouts };
+})();
+</script>
